@@ -1,9 +1,13 @@
 export const FIRESTORE_COLLECTIONS = {
   USERS: 'users',
   DEALER_APPLICATIONS: 'dealerApplications',
-  DEALERS: 'dealers',
   PRODUCTS: 'products',
+  CATEGORIES: 'categories',
+  CARTS: 'carts',
   ORDERS: 'orders',
-  SERVICE_BOOKINGS: 'serviceBookings',
+  ADDRESSES: 'addresses',
+  PAYMENTS: 'payments',
+  SERVICE_REQUESTS: 'serviceRequests',
   NOTIFICATIONS: 'notifications',
+  SETTINGS: 'settings',
 } as const;

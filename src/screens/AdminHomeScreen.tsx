@@ -11,6 +11,7 @@ import {
   fetchAllDealerApplications,
   reviewDealerApplicationDecision,
 } from '../services/authService';
+import { seedCatalogToFirestore } from '../services/catalogService';
 import { DealerApplication } from '../types';
 
 export function AdminHomeScreen() {
@@ -18,6 +19,7 @@ export function AdminHomeScreen() {
   const [applications, setApplications] = useState<DealerApplication[]>([]);
   const [loadingList, setLoadingList] = useState(true);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
+  const [seeding, setSeeding] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
@@ -76,6 +78,32 @@ export function AdminHomeScreen() {
 
       <FeedbackBanner message={error} variant="error" />
       <FeedbackBanner message={feedback} variant="success" />
+
+      <View style={styles.card}>
+        <Text style={styles.sectionTitle}>Firestore Catalog Seed</Text>
+        <PrimaryButton
+          title="Seed 5 Categories & 56 Products to Firestore"
+          variant="secondary"
+          loading={seeding}
+          onPress={() => {
+            setSeeding(true);
+            setError(null);
+            setFeedback(null);
+            void seedCatalogToFirestore()
+              .then((res) =>
+                setFeedback(
+                  `Seeded ${res.categoriesSeeded} categories and ${res.productsSeeded} products.`
+                )
+              )
+              .catch((e) =>
+                setError(
+                  e instanceof Error ? e.message : 'Unable to seed catalog.'
+                )
+              )
+              .finally(() => setSeeding(false));
+          }}
+        />
+      </View>
 
       <View style={styles.card}>
         <View style={styles.rowBetween}>
