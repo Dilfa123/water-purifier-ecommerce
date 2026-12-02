@@ -1,0 +1,294 @@
+{
+  "name": "Califnco Daily Product Instagram AI Publisher",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "triggerAtHour": 9,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      },
+      "id": "node-daily-trigger",
+      "name": "Daily Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [180, 300]
+    },
+    {
+      "parameters": {
+        "operation": "read",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $vars.GOOGLE_SHEET_ID }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Products",
+          "mode": "name"
+        },
+        "options": {}
+      },
+      "id": "node-sheets-read",
+      "name": "Google Sheets - Read Products",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [400, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const rows = $input.all().map(i => i.json);\nconst pending = rows.find(r => !r['Publication Status'] || String(r['Publication Status']).trim().toUpperCase() === 'PENDING');\nif (!pending) {\n  return [{ json: { hasPending: false } }];\n}\nconst productName = pending['Product Name'] || 'Califnco Water Purifier';\nconst productDesc = pending['Product Description'] || '';\nconst price = pending['Price'] || '';\nconst imagePrompt = `Clean minimalist commercial studio product photography of ${productName}, sleek modern white and brushed steel water purifier appliance on a clean marble kitchen countertop next to a crystal clear glass of pure drinking water, soft natural daylight, crisp focus, high resolution, photorealistic, no distorted text, no watermarks, no random clutter`;\nreturn [{\n  json: {\n    hasPending: true,\n    productId: pending['Product ID'],\n    productName,\n    productDesc,\n    existingImage: pending['Product Image'] || '',\n    price,\n    imagePrompt,\n    captionPrompt: `Write a concise, engaging Instagram marketing caption for a water purifier product.\\nProduct Name: ${productName}\\nDescription: ${productDesc}\\nPrice: INR ${price}\\nRequirements:\\n1. Highlight 2-3 clear health and purification benefits.\\n2. Include the exact product name and a strong call to action to order via the Califnco App.\\n3. Provide 10 relevant water-purifier and wellness hashtags.\\nReturn ONLY valid JSON: {\"caption\": \"...\", \"hashtags\": \"#... #...\"}`\n  }\n}];"
+      },
+      "id": "node-select-product",
+      "name": "Select Next Pending Product",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [620, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.hasPending }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "node-if-pending",
+      "name": "Has Pending Product?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [840, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={{ $vars.GEMINI_API_KEY }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ contents: [{ parts: [{ text: $json.captionPrompt }] }], generationConfig: { responseMimeType: 'application/json' } }) }}",
+        "options": {}
+      },
+      "id": "node-gemini-caption",
+      "name": "Gemini Generate Caption & Hashtags",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1080, 220]
+    },
+    {
+      "parameters": {
+        "jsCode": "const prev = $('Select Next Pending Product').first().json;\nconst rawText = $json.candidates?.[0]?.content?.parts?.[0]?.text || '{}';\nlet parsed = { caption: '', hashtags: '' };\ntry {\n  parsed = JSON.parse(rawText);\n} catch {\n  parsed = {\n    caption: `Upgrade to pure, mineral-rich hydration with ${prev.productName}! ${prev.productDesc} Order today on the Califnco App.`,\n    hashtags: '#Califnco #WaterPurifier #PureWater #ROPurifier #HealthyLiving #CleanDrinkingWater #HomeAppliances'\n  };\n}\nconst fullCaption = `${parsed.caption}\\n\\n${parsed.hashtags}`;\nreturn [{ json: { ...prev, caption: parsed.caption, hashtags: parsed.hashtags, fullCaption } }];"
+      },
+      "id": "node-parse-caption",
+      "name": "Parse Caption & Hashtags",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1300, 220]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $vars.HF_API_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ inputs: $json.imagePrompt }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "file"
+            }
+          }
+        }
+      },
+      "id": "node-hf-image",
+      "name": "AI Image Generation (Hugging Face)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1520, 220]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.cloudinary.com/v1_1/{{ $vars.CLOUDINARY_CLOUD_NAME }}/image/upload",
+        "sendBody": true,
+        "contentType": "multipart-form-data",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "parameterType": "formBinaryData",
+              "name": "file",
+              "inputDataFieldName": "data"
+            },
+            {
+              "name": "upload_preset",
+              "value": "={{ $vars.CLOUDINARY_UPLOAD_PRESET }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "node-cloudinary-upload",
+      "name": "Cloudinary Upload",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1740, 220]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v21.0/{{ $vars.IG_USER_ID }}/media",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "image_url",
+              "value": "={{ $json.secure_url }}"
+            },
+            {
+              "name": "caption",
+              "value": "={{ $('Parse Caption & Hashtags').first().json.fullCaption }}"
+            },
+            {
+              "name": "access_token",
+              "value": "={{ $vars.IG_ACCESS_TOKEN }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "node-ig-container",
+      "name": "Instagram Create Media Container",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1960, 220]
+    },
+    {
+      "parameters": {
+        "amount": 10,
+        "unit": "seconds"
+      },
+      "id": "node-ig-wait",
+      "name": "Wait 10s for Media Processing",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [2160, 220]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v21.0/{{ $vars.IG_USER_ID }}/media_publish",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "creation_id",
+              "value": "={{ $('Instagram Create Media Container').first().json.id }}"
+            },
+            {
+              "name": "access_token",
+              "value": "={{ $vars.IG_ACCESS_TOKEN }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "node-ig-publish",
+      "name": "Publish Instagram Post",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2380, 220]
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $vars.GOOGLE_SHEET_ID }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Products",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Product ID": "={{ $('Parse Caption & Hashtags').first().json.productId }}",
+            "Product Image": "={{ $('Cloudinary Upload').first().json.secure_url }}",
+            "Caption": "={{ $('Parse Caption & Hashtags').first().json.caption }}",
+            "Hashtags": "={{ $('Parse Caption & Hashtags').first().json.hashtags }}",
+            "Publication Date": "={{ $now.toISODate() }}",
+            "Publication Status": "PUBLISHED"
+          },
+          "matchingColumns": ["Product ID"]
+        },
+        "options": {}
+      },
+      "id": "node-sheets-update",
+      "name": "Update Google Sheets Status",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [2600, 220]
+    }
+  ],
+  "connections": {
+    "Daily Schedule Trigger": {
+      "main": [[{ "node": "Google Sheets - Read Products", "type": "main", "index": 0 }]]
+    },
+    "Google Sheets - Read Products": {
+      "main": [[{ "node": "Select Next Pending Product", "type": "main", "index": 0 }]]
+    },
+    "Select Next Pending Product": {
+      "main": [[{ "node": "Has Pending Product?", "type": "main", "index": 0 }]]
+    },
+    "Has Pending Product?": {
+      "main": [
+        [{ "node": "Gemini Generate Caption & Hashtags", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "Gemini Generate Caption & Hashtags": {
+      "main": [[{ "node": "Parse Caption & Hashtags", "type": "main", "index": 0 }]]
+    },
+    "Parse Caption & Hashtags": {
+      "main": [[{ "node": "AI Image Generation (Hugging Face)", "type": "main", "index": 0 }]]
+    },
+    "AI Image Generation (Hugging Face)": {
+      "main": [[{ "node": "Cloudinary Upload", "type": "main", "index": 0 }]]
+    },
+    "Cloudinary Upload": {
+      "main": [[{ "node": "Instagram Create Media Container", "type": "main", "index": 0 }]]
+    },
+    "Instagram Create Media Container": {
+      "main": [[{ "node": "Wait 10s for Media Processing", "type": "main", "index": 0 }]]
+    },
+    "Wait 10s for Media Processing": {
+      "main": [[{ "node": "Publish Instagram Post", "type": "main", "index": 0 }]]
+    },
+    "Publish Instagram Post": {
+      "main": [[{ "node": "Update Google Sheets Status", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
