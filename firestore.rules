@@ -1,0 +1,99 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function currentUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && currentUserData().role == 'ADMIN'
+        && currentUserData().accountStatus == 'ACTIVE';
+    }
+
+    function isValidCustomerCreate(uid) {
+      return request.resource.data.uid == uid
+        && request.resource.data.role == 'CUSTOMER'
+        && request.resource.data.accountStatus == 'ACTIVE';
+    }
+
+    function isValidDealerCreate(uid) {
+      return request.resource.data.uid == uid
+        && request.resource.data.role == 'DEALER'
+        && request.resource.data.accountStatus == 'PENDING';
+    }
+
+    // Users collection:
+    // - Self-registration can create CUSTOMER (ACTIVE) or DEALER (PENDING) only.
+    // - ADMIN role can never be assigned via client-side registration.
+    // - Users cannot change their own role, uid, email, accountStatus, or createdAt.
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isAdmin();
+
+      allow create: if isOwner(uid)
+        && request.resource.data.keys().hasAll([
+          'uid', 'name', 'email', 'phone', 'role', 'accountStatus', 'createdAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'uid', 'name', 'email', 'phone', 'role', 'accountStatus', 'createdAt'
+        ])
+        && (isValidCustomerCreate(uid) || isValidDealerCreate(uid));
+
+      allow update: if (
+          isOwner(uid)
+          && !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(['uid', 'email', 'role', 'accountStatus', 'createdAt'])
+        ) || (
+          isAdmin()
+          && !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(['uid', 'email', 'role', 'createdAt'])
+          && request.resource.data.accountStatus in ['ACTIVE', 'PENDING', 'REJECTED', 'SUSPENDED']
+        );
+
+      allow delete: if false;
+    }
+
+    // Dealer applications collection:
+    // - Document ID matches the dealer applicant's UID.
+    // - Created with initial approvalStatus == 'PENDING' by the applicant only.
+    // - Readable by the applicant or an authorized ADMIN.
+    // - Updatable (APPROVED / REJECTED) only by an authorized ADMIN.
+    match /dealerApplications/{applicationId} {
+      allow read: if isOwner(applicationId)
+        || (isSignedIn() && resource.data.userId == request.auth.uid)
+        || isAdmin();
+
+      allow create: if isOwner(applicationId)
+        && request.resource.data.keys().hasAll([
+          'userId', 'businessName', 'phone', 'email', 'approvalStatus', 'createdAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'userId', 'businessName', 'phone', 'email', 'approvalStatus', 'createdAt'
+        ])
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.approvalStatus == 'PENDING';
+
+      allow update: if isAdmin()
+        && !request.resource.data.diff(resource.data).affectedKeys()
+          .hasAny(['userId', 'businessName', 'phone', 'email', 'createdAt'])
+        && request.resource.data.approvalStatus in ['PENDING', 'APPROVED', 'REJECTED'];
+
+      allow delete: if isAdmin();
+    }
+
+    // Deny everything else by default.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

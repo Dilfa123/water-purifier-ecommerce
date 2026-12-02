@@ -1,0 +1,18 @@
+export const USER_ROLES = {
+  CUSTOMER: 'CUSTOMER',
+  DEALER: 'DEALER',
+  ADMIN: 'ADMIN',
+} as const;
+
+export const ACCOUNT_STATUSES = {
+  ACTIVE: 'ACTIVE',
+  PENDING: 'PENDING',
+  REJECTED: 'REJECTED',
+  SUSPENDED: 'SUSPENDED',
+} as const;
+
+export const APPROVAL_STATUSES = {
+  PENDING: 'PENDING',
+  APPROVED: 'APPROVED',
+  REJECTED: 'REJECTED',
+} as const;
