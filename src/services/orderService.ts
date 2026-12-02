@@ -100,6 +100,35 @@ function generateOrderNumber(orderType: OrderType): string {
   return `${prefix}-${Date.now().toString().slice(-6)}-${rand}`;
 }
 
+/**
+ * Strips optional undefined properties before writing to Firestore,
+ * since Firestore rejects any field whose value is `undefined`.
+ */
+function sanitizeDeliveryAddress(
+  address: DeliveryAddressSnapshot
+): DeliveryAddressSnapshot {
+  const sanitized: DeliveryAddressSnapshot = {
+    name: address.name,
+    phone: address.phone,
+    addressLine: address.addressLine,
+    city: address.city,
+    state: address.state,
+    postalCode: address.postalCode,
+  };
+
+  if (typeof address.instructions === 'string' && address.instructions.length > 0) {
+    sanitized.instructions = address.instructions;
+  }
+  if (typeof address.latitude === 'number' && Number.isFinite(address.latitude)) {
+    sanitized.latitude = address.latitude;
+  }
+  if (typeof address.longitude === 'number' && Number.isFinite(address.longitude)) {
+    sanitized.longitude = address.longitude;
+  }
+
+  return sanitized;
+}
+
 export async function placeOrder(
   params: PlaceOrderParams
 ): Promise<PlaceOrderResult> {
@@ -127,16 +156,15 @@ export async function placeOrder(
             productId: i.productId,
             quantity: i.quantity,
           })),
-          deliveryAddress: params.deliveryAddress,
+          deliveryAddress: sanitizeDeliveryAddress(params.deliveryAddress),
           paymentMethod: params.paymentMethod,
           orderType: params.orderType,
         }),
       });
     } catch {
       if (params.paymentMethod === 'RAZORPAY') {
-        throw new Error(
-          'Razorpay Test Checkout requires the trusted backend API to create and sign orders. Start the backend server or configure EXPO_PUBLIC_API_BASE_URL.'
-        );
+        // Backend unreachable — fall back to direct Firestore order + lightweight Razorpay endpoints.
+        return placeDirectRazorpayFirestoreOrder(params);
       }
       // For COD, fall through to direct Firestore creation below when local backend is offline.
       return placeDirectCodFirestoreOrder(params);
@@ -152,6 +180,16 @@ export async function placeOrder(
     };
 
     if (!response.ok || !payload.orderId || !payload.orderNumber) {
+      // Trusted backend rejected (e.g. missing Firebase Admin credentials) —
+      // fall back to the client-side order flow which only needs the
+      // lightweight /api/razorpay/* endpoints. 4xx business rejections
+      // (400/403/404) still surface to the user.
+      if (response.status >= 500 || response.status === 401 || response.status === 503) {
+        if (params.paymentMethod === 'RAZORPAY') {
+          return placeDirectRazorpayFirestoreOrder(params);
+        }
+        return placeDirectCodFirestoreOrder(params);
+      }
       throw new Error(
         payload.error ?? `Backend order creation failed (HTTP ${response.status}).`
       );
@@ -168,12 +206,135 @@ export async function placeOrder(
   }
 
   if (params.paymentMethod === 'RAZORPAY') {
-    throw new Error(
-      'Razorpay payment verification requires the trusted backend server (EXPO_PUBLIC_API_BASE_URL + RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET). Use Cash on Delivery or start the backend.'
-    );
+    if (!publicAppEnv.apiBaseUrl) {
+      throw new Error(
+        'Razorpay payment requires the backend server (EXPO_PUBLIC_API_BASE_URL). Use Cash on Delivery or start the backend.'
+      );
+    }
+    return placeDirectRazorpayFirestoreOrder(params);
   }
 
   return placeDirectCodFirestoreOrder(params);
+}
+
+async function placeDirectRazorpayFirestoreOrder(
+  params: PlaceOrderParams
+): Promise<PlaceOrderResult> {
+  if (!db || !publicAppEnv.apiBaseUrl) {
+    throw new Error('Firestore and backend API URL must be configured.');
+  }
+  const firestore = db;
+
+  const verifiedProducts: Record<string, Product> = { ...params.productsById };
+  await Promise.all(
+    params.cartItems.map(async (ci) => {
+      try {
+        const snap = await getDoc(
+          doc(firestore, FIRESTORE_COLLECTIONS.PRODUCTS, ci.productId)
+        );
+        if (snap.exists()) {
+          verifiedProducts[ci.productId] = {
+            id: snap.id,
+            ...snap.data(),
+          } as Product;
+        }
+      } catch {
+        // Keep seeded fallback if products collection has not been seeded yet.
+      }
+    })
+  );
+
+  const isWholesale = params.orderType === 'WHOLESALE';
+  const summary = buildOrderSummary(params.cartItems, verifiedProducts, isWholesale);
+  if (summary.items.length === 0) {
+    throw new Error('No valid products found in cart.');
+  }
+
+  const orderRef = doc(collection(firestore, FIRESTORE_COLLECTIONS.ORDERS));
+  const paymentRef = doc(collection(firestore, FIRESTORE_COLLECTIONS.PAYMENTS));
+  const orderNumber = generateOrderNumber(params.orderType);
+
+  // Create the Razorpay order server-side first so we can store its id.
+  const rzpRes = await fetch(`${publicAppEnv.apiBaseUrl}/api/razorpay/create-order`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      amount: summary.total,
+      currency: 'INR',
+      receipt: orderNumber,
+    }),
+  });
+  const rzpPayload = (await rzpRes.json()) as {
+    id?: string;
+    keyId?: string;
+    error?: string;
+  };
+  if (!rzpRes.ok || !rzpPayload.id) {
+    throw new Error(
+      rzpPayload.error ?? 'Failed to create Razorpay order on backend.'
+    );
+  }
+
+  try {
+    const batch = writeBatch(firestore);
+    batch.set(orderRef, {
+      orderNumber,
+      userId: params.userId,
+      customerName: params.customerName,
+      customerEmail: params.customerEmail,
+      customerPhone: params.customerPhone,
+      orderType: params.orderType,
+      items: summary.items,
+      subtotal: summary.subtotal,
+      deliveryCharge: summary.deliveryCharge,
+      total: summary.total,
+      paymentMethod: 'RAZORPAY',
+      paymentStatus: 'PENDING',
+      orderStatus: 'PENDING',
+      razorpayOrderId: rzpPayload.id,
+      deliveryAddress: sanitizeDeliveryAddress(params.deliveryAddress),
+      createdAt: serverTimestamp(),
+    });
+
+    batch.set(paymentRef, {
+      orderId: orderRef.id,
+      orderNumber,
+      userId: params.userId,
+      amount: summary.total,
+      currency: 'INR',
+      method: 'RAZORPAY',
+      status: 'CREATED',
+      razorpayOrderId: rzpPayload.id,
+      createdAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+
+    await createInAppNotification(
+      params.userId,
+      `Order ${orderNumber} Placed`,
+      `Your ${params.orderType.toLowerCase()} order of ₹${summary.total} is awaiting payment.`,
+      'ORDER',
+      orderRef.id
+    );
+    void dispatchBackendOrderNotification({
+      event: 'ORDER_CREATED',
+      title: `Order ${orderNumber} Placed`,
+      message: `Thank you for ordering with Califnco! Order total: ₹${summary.total}.`,
+      orderNumber,
+    });
+
+    return {
+      orderId: orderRef.id,
+      orderNumber,
+      total: summary.total,
+      razorpayOrderId: rzpPayload.id,
+      razorpayKeyId: rzpPayload.keyId ?? publicAppEnv.razorpayKeyId,
+      usedTrustedBackend: false,
+    };
+  } catch (error) {
+    throw new Error(mapFirebaseErrorMessage(error));
+  }
 }
 
 async function placeDirectCodFirestoreOrder(
@@ -230,7 +391,7 @@ async function placeDirectCodFirestoreOrder(
       paymentMethod: 'COD',
       paymentStatus: 'COD_PENDING',
       orderStatus: 'PENDING',
-      deliveryAddress: params.deliveryAddress,
+      deliveryAddress: sanitizeDeliveryAddress(params.deliveryAddress),
       createdAt: serverTimestamp(),
     });
 
@@ -287,19 +448,103 @@ export async function verifyRazorpayPaymentOnBackend(params: {
   }
 
   const idToken = await auth.currentUser.getIdToken();
-  const res = await fetch(`${publicAppEnv.apiBaseUrl}/api/payments/verify`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-    },
-    body: JSON.stringify(params),
-  });
+  let verified = false;
+  let trustedBackendUpdated = false;
 
-  const data = (await res.json()) as { error?: string; verified?: boolean };
-  if (!res.ok || !data.verified) {
-    throw new Error(data.error ?? 'Payment signature verification failed.');
+  try {
+    const res = await fetch(`${publicAppEnv.apiBaseUrl}/api/payments/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify(params),
+    });
+
+    if (res.ok) {
+      const data = (await res.json()) as { error?: string; verified?: boolean };
+      if (data.verified) {
+        verified = true;
+        trustedBackendUpdated = true;
+      } else {
+        throw new Error(data.error ?? 'Payment signature verification failed.');
+      }
+    }
+  } catch (err) {
+    // Trusted endpoint unavailable (e.g. missing Firebase Admin credentials) —
+    // fall through to the lightweight signature check below.
+    if (err instanceof Error && err.message.includes('signature')) {
+      throw err;
+    }
   }
+
+  if (!verified) {
+    const res = await fetch(`${publicAppEnv.apiBaseUrl}/api/razorpay/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        razorpayOrderId: params.razorpayOrderId,
+        razorpayPaymentId: params.razorpayPaymentId,
+        razorpaySignature: params.razorpaySignature,
+      }),
+    });
+    const data = (await res.json()) as { error?: string; verified?: boolean };
+    if (!res.ok || !data.verified) {
+      throw new Error(data.error ?? 'Payment signature verification failed.');
+    }
+    verified = true;
+  }
+
+  if (!verified || trustedBackendUpdated || !db) {
+    return;
+  }
+
+  // Lightweight path: mark the order + payment as PAID directly in Firestore
+  // (permitted by firestore.rules for the order owner with a razorpayPaymentId).
+  const firestore = db;
+  const orderRef = doc(firestore, FIRESTORE_COLLECTIONS.ORDERS, params.orderId);
+  const orderSnap = await getDoc(orderRef);
+  if (!orderSnap.exists() || orderSnap.data()?.userId !== auth?.currentUser?.uid) {
+    throw new Error('Order not found for payment verification.');
+  }
+
+  const paySnap = await getDocs(
+    query(
+      collection(firestore, FIRESTORE_COLLECTIONS.PAYMENTS),
+      where('orderId', '==', params.orderId)
+    )
+  );
+
+  const batch = writeBatch(firestore);
+  batch.update(orderRef, {
+    paymentStatus: 'PAID',
+    orderStatus: 'CONFIRMED',
+    razorpayPaymentId: params.razorpayPaymentId,
+    paidAt: serverTimestamp(),
+  });
+  paySnap.docs.forEach((d) => {
+    batch.update(d.ref, {
+      status: 'PAID',
+      razorpayPaymentId: params.razorpayPaymentId,
+      verifiedAt: serverTimestamp(),
+    });
+  });
+  await batch.commit();
+
+  const orderData = orderSnap.data() as { orderNumber?: string; total?: number };
+  await createInAppNotification(
+    auth.currentUser!.uid,
+    `Payment Received for ${orderData.orderNumber ?? params.orderId}`,
+    `₹${orderData.total ?? 0} paid via Razorpay. Thank you!`,
+    'PAYMENT',
+    params.orderId
+  );
+  void dispatchBackendOrderNotification({
+    event: 'PAYMENT_CONFIRMED',
+    title: `Payment Confirmed ${orderData.orderNumber ?? ''}`,
+    message: `Razorpay payment of ₹${orderData.total ?? 0} verified successfully.`,
+    orderNumber: orderData.orderNumber,
+  });
 }
 
 export function subscribeUserOrders(

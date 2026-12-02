@@ -390,6 +390,101 @@ app.post('/api/notifications/send', requireFirebaseAuth, async (req: AuthedReque
   }
 });
 
+// Lightweight Razorpay endpoints — no Firebase Admin SDK required.
+// Used by the web client which writes the order document to Firestore itself
+// (allowed by firestore.rules for PENDING orders) and only needs the backend
+// for server-side Razorpay order creation + HMAC signature verification.
+
+app.post('/api/razorpay/create-order', async (req, res) => {
+  try {
+    const { amount, currency, receipt } = req.body as {
+      amount?: number;
+      currency?: string;
+      receipt?: string;
+    };
+
+    const rzpKeyId = process.env.RAZORPAY_KEY_ID;
+    const rzpSecret = process.env.RAZORPAY_KEY_SECRET;
+    if (!rzpKeyId || !rzpSecret) {
+      res.status(503).json({
+        error:
+          'Razorpay Test Mode credentials (RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET) are not configured on the backend.',
+      });
+      return;
+    }
+
+    if (!Number.isFinite(amount) || (amount ?? 0) <= 0) {
+      res.status(400).json({ error: 'A positive amount (INR) is required.' });
+      return;
+    }
+
+    const authToken = Buffer.from(`${rzpKeyId}:${rzpSecret}`).toString('base64');
+    const rzpRes = await fetch('https://api.razorpay.com/v1/orders', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Basic ${authToken}`,
+      },
+      body: JSON.stringify({
+        amount: Math.round((amount as number) * 100),
+        currency: currency ?? 'INR',
+        receipt: receipt ?? `rcpt_${Date.now()}`,
+      }),
+    });
+
+    if (!rzpRes.ok) {
+      const errText = await rzpRes.text();
+      res.status(502).json({ error: `Razorpay order creation failed: ${errText}` });
+      return;
+    }
+
+    const rzpJson = (await rzpRes.json()) as { id: string };
+    res.json({ id: rzpJson.id, keyId: rzpKeyId });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Razorpay order creation failed.',
+    });
+  }
+});
+
+app.post('/api/razorpay/verify', (req, res) => {
+  try {
+    const { razorpayOrderId, razorpayPaymentId, razorpaySignature } =
+      req.body as {
+        razorpayOrderId?: string;
+        razorpayPaymentId?: string;
+        razorpaySignature?: string;
+      };
+
+    const secret = process.env.RAZORPAY_KEY_SECRET;
+    if (!secret) {
+      res.status(503).json({ error: 'RAZORPAY_KEY_SECRET is not configured.' });
+      return;
+    }
+
+    if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
+      res.status(400).json({ error: 'Missing payment verification fields.' });
+      return;
+    }
+
+    const expected = crypto
+      .createHmac('sha256', secret)
+      .update(`${razorpayOrderId}|${razorpayPaymentId}`)
+      .digest('hex');
+
+    if (expected !== razorpaySignature) {
+      res.status(400).json({ verified: false, error: 'Invalid payment signature.' });
+      return;
+    }
+
+    res.json({ verified: true });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Verification error.',
+    });
+  }
+});
+
 const port = Number(process.env.PORT ?? 4000);
 app.listen(port, () => {
   console.log(`Califnco backend listening on http://localhost:${port}`);

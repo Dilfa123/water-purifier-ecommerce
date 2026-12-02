@@ -126,7 +126,18 @@ service cloud.firestore {
           || isApprovedDealer()
         );
 
-      allow update: if isAdmin();
+      allow update: if isAdmin()
+        || (
+          isSignedIn()
+          && resource.data.userId == request.auth.uid
+          && request.resource.data.paymentMethod == 'RAZORPAY'
+          && request.resource.data.paymentStatus == 'PAID'
+          && request.resource.data.orderStatus == 'CONFIRMED'
+          && request.resource.data.razorpayPaymentId is string
+          && request.resource.data.razorpayPaymentId.size() > 0
+          && !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(['uid', 'userId', 'orderNumber', 'customerEmail', 'items', 'subtotal', 'deliveryCharge', 'total', 'paymentMethod', 'deliveryAddress', 'createdAt'])
+        );
       allow delete: if false;
     }
 
@@ -136,7 +147,17 @@ service cloud.firestore {
       allow create: if isSignedIn()
         && request.resource.data.userId == request.auth.uid
         && request.resource.data.status in ['CREATED', 'COD_PENDING'];
-      allow update: if isAdmin();
+      allow update: if isAdmin()
+        || (
+          isSignedIn()
+          && resource.data.userId == request.auth.uid
+          && resource.data.method == 'RAZORPAY'
+          && request.resource.data.status == 'PAID'
+          && request.resource.data.razorpayPaymentId is string
+          && request.resource.data.razorpayPaymentId.size() > 0
+          && !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(['orderId', 'orderNumber', 'userId', 'amount', 'currency', 'method', 'createdAt'])
+        );
       allow delete: if false;
     }
 

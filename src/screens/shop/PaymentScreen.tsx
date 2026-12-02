@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { ActivityIndicator, StyleSheet, Text, View } from 'react-native';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ActivityIndicator, Platform, StyleSheet, Text, View } from 'react-native';
 import { WebView, WebViewMessageEvent } from 'react-native-webview';
 import { FeedbackBanner } from '../../components/FeedbackBanner';
 import { PrimaryButton } from '../../components/PrimaryButton';
@@ -20,6 +20,20 @@ interface PaymentScreenProps {
   onCancel: () => void;
 }
 
+interface RazorpaySuccessResponse {
+  razorpay_order_id: string;
+  razorpay_payment_id: string;
+  razorpay_signature: string;
+}
+
+interface RazorpayMessage {
+  type: 'SUCCESS' | 'FAILED' | 'DISMISSED';
+  razorpay_order_id?: string;
+  razorpay_payment_id?: string;
+  razorpay_signature?: string;
+  reason?: string;
+}
+
 export function PaymentScreen({
   orderId,
   orderNumber,
@@ -36,9 +50,11 @@ export function PaymentScreen({
   const { colors } = useTheme();
   const [verifying, setVerifying] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [webCheckoutReady, setWebCheckoutReady] = useState(false);
+  const webOpenedRef = useRef(false);
 
-  const checkoutHtml = useMemo(() => {
-    const options = JSON.stringify({
+  const razorpayOptions = useMemo(
+    () => ({
       key: razorpayKeyId,
       amount: Math.round(total * 100),
       currency: 'INR',
@@ -51,62 +67,20 @@ export function PaymentScreen({
         contact: customerPhone,
       },
       theme: { color: '#0B6E99' },
-    });
+    }),
+    [
+      customerEmail,
+      customerName,
+      customerPhone,
+      orderNumber,
+      razorpayKeyId,
+      razorpayOrderId,
+      total,
+    ]
+  );
 
-    return `<!DOCTYPE html>
-<html>
-<head>
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
-</head>
-<body style="font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#F4F8FB;">
-  <p style="color:#0F172A;">Opening Razorpay Test Checkout...</p>
-  <script>
-    var opts = ${options};
-    opts.handler = function (response) {
-      window.ReactNativeWebView.postMessage(JSON.stringify({
-        type: 'SUCCESS',
-        razorpay_order_id: response.razorpay_order_id,
-        razorpay_payment_id: response.razorpay_payment_id,
-        razorpay_signature: response.razorpay_signature
-      }));
-    };
-    opts.modal = {
-      ondismiss: function () {
-        window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'DISMISSED' }));
-      }
-    };
-    var rzp = new Razorpay(opts);
-    rzp.on('payment.failed', function (resp) {
-      window.ReactNativeWebView.postMessage(JSON.stringify({
-        type: 'FAILED',
-        reason: (resp.error && resp.error.description) || 'Payment failed'
-      }));
-    });
-    rzp.open();
-  </script>
-</body>
-</html>`;
-  }, [
-    customerEmail,
-    customerName,
-    customerPhone,
-    orderNumber,
-    razorpayKeyId,
-    razorpayOrderId,
-    total,
-  ]);
-
-  const handleMessage = async (event: WebViewMessageEvent) => {
+  const processMessage = async (msg: RazorpayMessage) => {
     try {
-      const msg = JSON.parse(event.nativeEvent.data) as {
-        type: 'SUCCESS' | 'FAILED' | 'DISMISSED';
-        razorpay_order_id?: string;
-        razorpay_payment_id?: string;
-        razorpay_signature?: string;
-        reason?: string;
-      };
-
       if (msg.type === 'DISMISSED') {
         setError('Payment was cancelled before completion.');
         return;
@@ -143,6 +117,118 @@ export function PaymentScreen({
     }
   };
 
+  const handleMessage = async (event: WebViewMessageEvent) => {
+    try {
+      const msg = JSON.parse(event.nativeEvent.data) as RazorpayMessage;
+      await processMessage(msg);
+    } catch {
+      setError('Unable to process Razorpay response.');
+    }
+  };
+
+  // Web path: load Razorpay checkout.js and open the checkout modal directly.
+  useEffect(() => {
+    if (Platform.OS !== 'web' || webOpenedRef.current) {
+      return;
+    }
+    webOpenedRef.current = true;
+
+    const openCheckout = () => {
+      const Razorpay = (
+        window as unknown as {
+          Razorpay?: new (opts: Record<string, unknown>) => { open: () => void };
+        }
+      ).Razorpay;
+      if (!Razorpay) {
+        setError('Razorpay checkout script failed to load.');
+        return;
+      }
+      const rzp = new Razorpay({
+        ...razorpayOptions,
+        handler: (response: RazorpaySuccessResponse) => {
+          void processMessage({
+            type: 'SUCCESS',
+            razorpay_order_id: response.razorpay_order_id,
+            razorpay_payment_id: response.razorpay_payment_id,
+            razorpay_signature: response.razorpay_signature,
+          });
+        },
+        modal: {
+          ondismiss: () => {
+            void processMessage({ type: 'DISMISSED' });
+          },
+        },
+      });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (rzp as any).on('payment.failed', (resp: { error?: { description?: string } }) => {
+        void processMessage({
+          type: 'FAILED',
+          reason: resp?.error?.description ?? 'Payment failed',
+        });
+      });
+      rzp.open();
+    };
+
+    const existing = document.querySelector<HTMLScriptElement>(
+      'script[src="https://checkout.razorpay.com/v1/checkout.js"]'
+    );
+    if (existing) {
+      openCheckout();
+      return;
+    }
+
+    const script = document.createElement('script');
+    script.src = 'https://checkout.razorpay.com/v1/checkout.js';
+    script.onload = () => {
+      setWebCheckoutReady(true);
+      openCheckout();
+    };
+    script.onerror = () => {
+      setError('Failed to load Razorpay checkout script. Check your connection.');
+    };
+    document.body.appendChild(script);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const checkoutHtml = useMemo(() => {
+    const options = JSON.stringify(razorpayOptions);
+
+    return `<!DOCTYPE html>
+<html>
+<head>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+</head>
+<body style="font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#F4F8FB;">
+  <p style="color:#0F172A;">Opening Razorpay Test Checkout...</p>
+  <script>
+    var opts = ${options};
+    opts.handler = function (response) {
+      window.ReactNativeWebView.postMessage(JSON.stringify({
+        type: 'SUCCESS',
+        razorpay_order_id: response.razorpay_order_id,
+        razorpay_payment_id: response.razorpay_payment_id,
+        razorpay_signature: response.razorpay_signature
+      }));
+    };
+    opts.modal = {
+      ondismiss: function () {
+        window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'DISMISSED' }));
+      }
+    };
+    var rzp = new Razorpay(opts);
+    rzp.on('payment.failed', function (resp) {
+      window.ReactNativeWebView.postMessage(JSON.stringify({
+        type: 'FAILED',
+        reason: (resp.error && resp.error.description) || 'Payment failed'
+      }));
+    });
+    rzp.open();
+  </script>
+</body>
+</html>`;
+  }, [razorpayOptions]);
+
   if (verifying) {
     return (
       <View style={[styles.center, { backgroundColor: colors.background }]}>
@@ -159,6 +245,21 @@ export function PaymentScreen({
       <View style={[styles.center, { backgroundColor: colors.background }]}>
         <FeedbackBanner message={error} variant="error" />
         <PrimaryButton title="Back to Checkout" onPress={onCancel} />
+      </View>
+    );
+  }
+
+  if (Platform.OS === 'web') {
+    return (
+      <View style={[styles.center, { backgroundColor: colors.background }]}>
+        {!webCheckoutReady ? (
+          <>
+            <ActivityIndicator size="large" color={colors.primary} />
+            <Text style={{ color: colors.textPrimary, fontWeight: '600' }}>
+              Opening Razorpay Test Checkout...
+            </Text>
+          </>
+        ) : null}
       </View>
     );
   }
@@ -180,8 +281,9 @@ const styles = StyleSheet.create({
   },
   center: {
     flex: 1,
+    alignItems: 'center',
     justifyContent: 'center',
+    gap: 16,
     padding: 24,
-    gap: 14,
   },
 });

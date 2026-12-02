@@ -10,7 +10,7 @@ import { useTheme } from '../../context/ThemeContext';
 import { useAuth } from '../../hooks/useAuth';
 import { fetchUserAddresses } from '../../services/addressService';
 import { placeOrder } from '../../services/orderService';
-import { Address, PaymentMethod } from '../../types';
+import { Address, DeliveryAddressSnapshot, PaymentMethod } from '../../types';
 import { validatePhone, validateRequiredText } from '../../utils/validation';
 
 interface CheckoutScreenProps {
@@ -51,6 +51,7 @@ export function CheckoutScreen({
   const [instructions, setInstructions] = useState(
     selectedAddress?.instructions ?? ''
   );
+  const [defaultAddress, setDefaultAddress] = useState<Address | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -71,6 +72,7 @@ export function CheckoutScreen({
         .then((list) => {
           const def = list.find((a) => a.isDefault) ?? list[0];
           if (def) {
+            setDefaultAddress(def);
             setName(def.name);
             setPhone(def.phone);
             setAddressLine(def.addressLine);
@@ -104,6 +106,26 @@ export function CheckoutScreen({
     setSubmitting(true);
     setError(null);
     try {
+      const activeAddress = selectedAddress ?? defaultAddress;
+      const trimmedInstructions = instructions.trim();
+      const deliveryAddress: DeliveryAddressSnapshot = {
+        name: name.trim(),
+        phone: phone.trim(),
+        addressLine: addressLine.trim(),
+        city: city.trim(),
+        state: stateName.trim(),
+        postalCode: postalCode.trim(),
+        ...(trimmedInstructions ? { instructions: trimmedInstructions } : {}),
+        ...(typeof activeAddress?.latitude === 'number' &&
+        Number.isFinite(activeAddress.latitude)
+          ? { latitude: activeAddress.latitude }
+          : {}),
+        ...(typeof activeAddress?.longitude === 'number' &&
+        Number.isFinite(activeAddress.longitude)
+          ? { longitude: activeAddress.longitude }
+          : {}),
+      };
+
       const result = await placeOrder({
         userId: firebaseUser.uid,
         customerName: name.trim(),
@@ -112,17 +134,7 @@ export function CheckoutScreen({
         orderType: isWholesale ? 'WHOLESALE' : 'RETAIL',
         cartItems: items,
         productsById,
-        deliveryAddress: {
-          name: name.trim(),
-          phone: phone.trim(),
-          addressLine: addressLine.trim(),
-          city: city.trim(),
-          state: stateName.trim(),
-          postalCode: postalCode.trim(),
-          instructions: instructions.trim(),
-          latitude: selectedAddress?.latitude,
-          longitude: selectedAddress?.longitude,
-        },
+        deliveryAddress,
         paymentMethod,
       });
 
