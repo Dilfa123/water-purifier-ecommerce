@@ -1,0 +1,176 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function currentUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && currentUserData().role == 'ADMIN'
+        && currentUserData().accountStatus == 'ACTIVE';
+    }
+
+    function isApprovedDealer() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && currentUserData().role == 'DEALER'
+        && currentUserData().accountStatus == 'ACTIVE'
+        && exists(/databases/$(database)/documents/dealerApplications/$(request.auth.uid))
+        && get(/databases/$(database)/documents/dealerApplications/$(request.auth.uid)).data.approvalStatus == 'APPROVED';
+    }
+
+    function isValidCustomerCreate(uid) {
+      return request.resource.data.uid == uid
+        && request.resource.data.role == 'CUSTOMER'
+        && request.resource.data.accountStatus == 'ACTIVE';
+    }
+
+    function isValidDealerCreate(uid) {
+      return request.resource.data.uid == uid
+        && request.resource.data.role == 'DEALER'
+        && request.resource.data.accountStatus == 'PENDING';
+    }
+
+    // Users: self-registration restricted to CUSTOMER (ACTIVE) or DEALER (PENDING).
+    // Users can never modify their own role or accountStatus.
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isAdmin();
+
+      allow create: if isOwner(uid)
+        && request.resource.data.keys().hasAll([
+          'uid', 'name', 'email', 'phone', 'role', 'accountStatus', 'createdAt'
+        ])
+        && (isValidCustomerCreate(uid) || isValidDealerCreate(uid));
+
+      allow update: if (
+          isOwner(uid)
+          && !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(['uid', 'email', 'role', 'accountStatus', 'createdAt'])
+        ) || (
+          isAdmin()
+          && !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(['uid', 'email', 'role', 'createdAt'])
+          && request.resource.data.accountStatus in ['ACTIVE', 'PENDING', 'REJECTED', 'SUSPENDED']
+        );
+
+      allow delete: if false;
+    }
+
+    // Dealer applications: applicant creates PENDING; only ADMIN approves/rejects.
+    match /dealerApplications/{applicationId} {
+      allow read: if isOwner(applicationId)
+        || (isSignedIn() && resource.data.userId == request.auth.uid)
+        || isAdmin();
+
+      allow create: if isOwner(applicationId)
+        && request.resource.data.keys().hasAll([
+          'userId', 'businessName', 'phone', 'email', 'approvalStatus', 'createdAt'
+        ])
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.approvalStatus == 'PENDING';
+
+      allow update: if isAdmin()
+        && !request.resource.data.diff(resource.data).affectedKeys()
+          .hasAny(['userId', 'businessName', 'phone', 'email', 'createdAt'])
+        && request.resource.data.approvalStatus in ['PENDING', 'APPROVED', 'REJECTED'];
+
+      allow delete: if isAdmin();
+    }
+
+    // Public/authenticated catalog read; ADMIN-only write.
+    match /categories/{categoryId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /products/{productId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Persistent carts: strictly per-user.
+    match /carts/{uid} {
+      allow read, write: if isOwner(uid);
+    }
+
+    // Delivery addresses: strictly owner or admin.
+    match /addresses/{addressId} {
+      allow read: if (isSignedIn() && resource.data.userId == request.auth.uid) || isAdmin();
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isSignedIn() && resource.data.userId == request.auth.uid;
+    }
+
+    // Orders: owner or admin can read.
+    // Wholesale orders require approved dealer status.
+    // Client cannot mark orders PAID directly; only Admin or trusted Admin SDK backend can update status/payment.
+    match /orders/{orderId} {
+      allow read: if (isSignedIn() && resource.data.userId == request.auth.uid) || isAdmin();
+
+      allow create: if isSignedIn()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.orderStatus == 'PENDING'
+        && request.resource.data.paymentStatus in ['PENDING', 'COD_PENDING']
+        && (
+          request.resource.data.orderType != 'WHOLESALE'
+          || isApprovedDealer()
+        );
+
+      allow update: if isAdmin();
+      allow delete: if false;
+    }
+
+    // Payments: protected per user or admin; only Admin / backend marks PAID.
+    match /payments/{paymentId} {
+      allow read: if (isSignedIn() && resource.data.userId == request.auth.uid) || isAdmin();
+      allow create: if isSignedIn()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.status in ['CREATED', 'COD_PENDING'];
+      allow update: if isAdmin();
+      allow delete: if false;
+    }
+
+    // Service bookings: customer creates PENDING; admin manages assignment/status.
+    match /serviceRequests/{requestId} {
+      allow read: if (isSignedIn() && resource.data.userId == request.auth.uid) || isAdmin();
+      allow create: if isSignedIn()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.status == 'PENDING';
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // Notifications: user reads and marks own notifications read; admin/owner creates.
+    match /notifications/{notificationId} {
+      allow read: if (isSignedIn() && resource.data.userId == request.auth.uid) || isAdmin();
+      allow create: if (isSignedIn() && request.resource.data.userId == request.auth.uid) || isAdmin();
+      allow update: if (
+          isSignedIn()
+          && resource.data.userId == request.auth.uid
+          && !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(['userId', 'title', 'body', 'type', 'createdAt'])
+        ) || isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // App settings: readable by signed-in users, writable only by ADMIN.
+    match /settings/{settingId} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
